@@ -1,0 +1,296 @@
+rules:
+  - id: java.stdlib.cwe-79.httpserver-xss
+    languages: [java]
+    severity: ERROR
+    message: >-
+      `$DATA` contains data from the HTTP request and is written to the HTTP
+      response without HTML encoding. If the browser renders the response as
+      HTML, an attacker can inject script that runs in the victim's session
+      (cross-site scripting). Encode the value for the context it is placed in
+      before writing it: the JDK has no HTML encoder, so use a maintained one
+      such as `Encode.forHtml` from the OWASP Java Encoder. If the response is
+      not meant to be HTML, set a non-HTML `Content-Type` such as `text/plain`
+      or `application/json` before writing the body.
+    metadata:
+      category: security
+      subcategory: [vuln]
+      cwe: ["CWE-79: Improper Neutralization of Input During Web Page Generation"]
+      owasp: ["A05:2025 - Injection"]
+      confidence: HIGH
+      likelihood: HIGH
+      impact: MEDIUM
+      references:
+        - https://cwe.mitre.org/data/definitions/79.html
+        - https://owasp.org/Top10/2025/A05_2025-Injection/
+        # Sources and sinks
+        - https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpExchange.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/com/sun/net/httpserver/Request.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpHandlers.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/OutputStream.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/InputStream.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/Writer.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/PrintWriter.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/PrintStream.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/DataOutputStream.html
+        # Sanitizers
+        - https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/com/sun/net/httpserver/Headers.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/String.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Integer.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/UUID.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/URLEncoder.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Base64.Encoder.html
+        - https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/HexFormat.html
+        - https://javadoc.io/doc/org.owasp.encoder/encoder/latest/org/owasp/encoder/Encode.html
+        - https://commons.apache.org/proper/commons-text/apidocs/org/apache/commons/text/StringEscapeUtils.html
+    mode: taint
+    options:
+      taint_assume_safe_booleans: true
+      taint_assume_safe_numbers: true
+      taint_assume_safe_indexes: true
+
+    pattern-sources:
+      # HttpExchange / HttpsExchange / Request. The receiver is deliberately not
+      # typed: handlers are often lambdas whose parameter has no declared type.
+      - pattern: $EXCHANGE.getRequestURI()
+      - pattern: $EXCHANGE.getRequestHeaders()
+      - pattern: $EXCHANGE.getRequestBody()
+
+    pattern-propagators:
+      # Builders, writers and buffers
+      - pattern: $TO.append($FROM, ...)
+        from: $FROM
+        to: $TO
+      - pattern: $TO.insert($INDEX, $FROM)
+        from: $FROM
+        to: $TO
+      - pattern: $TO.write($FROM, ...)
+        from: $FROM
+        to: $TO
+      # Chained calls, e.g. sb.append("<p>").append(value).append("</p>"): the
+      # builder is marked where it is used after the chain.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $BUILDER.append(...). ... .append($FROM);
+                  ...
+              - pattern-inside: |
+                  for (...) { ... $BUILDER.append(...). ... .append($FROM); ... }
+                  ...
+              - pattern-inside: |
+                  while (...) { ... $BUILDER.append(...). ... .append($FROM); ... }
+                  ...
+              - pattern-inside: |
+                  if (...) { ... $BUILDER.append(...). ... .append($FROM); ... }
+                  ...
+          - pattern: $TO
+          - metavariable-comparison:
+              metavariable: $TO
+              comparison: str($TO) == str($BUILDER)
+        from: $FROM
+        to: $TO
+      # Collections and maps
+      - pattern: $TO.add($FROM)
+        from: $FROM
+        to: $TO
+      - pattern: $TO.addAll($FROM)
+        from: $FROM
+        to: $TO
+      - pattern: $TO.put($KEY, $FROM)
+        from: $FROM
+        to: $TO
+      - pattern: $TO.putIfAbsent($KEY, $FROM)
+        from: $FROM
+        to: $TO
+      - pattern: $TO.putAll($FROM)
+        from: $FROM
+        to: $TO
+      - pattern: $TO.computeIfAbsent(...).add($FROM)
+        from: $FROM
+        to: $TO
+      - pattern: $FROM.forEach(($TO) -> ...)
+        from: $FROM
+        to: $TO
+      - pattern: $FROM.forEach(($TO, $VALUE) -> ...)
+        from: $FROM
+        to: $TO
+      - pattern: $FROM.forEach(($KEY, $TO) -> ...)
+        from: $FROM
+        to: $TO
+      # Streams
+      - pattern: $FROM.read($TO, ...)
+        from: $FROM
+        to: $TO
+      - pattern: $FROM.readNBytes($TO, ...)
+        from: $FROM
+        to: $TO
+      - pattern: $FROM.transferTo($TO)
+        from: $FROM
+        to: $TO
+
+    pattern-sanitizers:
+      # HTML encoders
+      - patterns:
+          - pattern: org.owasp.encoder.Encode.$ENCODE(...)
+          - metavariable-regex:
+              metavariable: $ENCODE
+              regex: ^for(Html|Xml|JavaScript|Css|UriComponent)
+      - patterns:
+          - pattern-either:
+              - pattern: org.apache.commons.text.StringEscapeUtils.$ESCAPE(...)
+              - pattern: org.apache.commons.lang3.StringEscapeUtils.$ESCAPE(...)
+          - metavariable-regex:
+              metavariable: $ESCAPE
+              regex: ^escape(Html3|Html4|Xml10|Xml11)$
+      # Hand-written encoding: replace("<", "&lt;")
+      - patterns:
+          - pattern: $TEXT.$REPLACE("<", "$ENTITY")
+          - metavariable-regex:
+              metavariable: $REPLACE
+              regex: ^(replace|replaceAll)$
+          - metavariable-regex:
+              metavariable: $ENTITY
+              regex: ^&(lt|#0*60|#[xX]0*3[cC]);$
+      # Hand-written encoding, character by character: '<' has its own branch
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  switch ($CHAR) { case '<': ... }
+              - pattern-inside: |
+                  if ($CHAR == '<') { ... } else { ... }
+          - pattern: $CHAR
+      # Removal of everything outside a harmless character class
+      - patterns:
+          - pattern: $TEXT.replaceAll("$REGEX", "$REPLACEMENT")
+          - metavariable-regex:
+              metavariable: $REGEX
+              regex: ^\[\^(a-z|A-Z|0-9|\\+[wds.-]|[ _.,])+-?\][+*]?$
+          - metavariable-regex:
+              metavariable: $REPLACEMENT
+              regex: ^[\w .-]*$
+      # Validation of the whole string against harmless character classes
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  if ($VALUE.matches("$REGEX")) { ... }
+              - pattern-inside: |
+                  if ($OTHER && $VALUE.matches("$REGEX")) { ... }
+              - pattern-inside: |
+                  if (!$VALUE.matches("$REGEX")) { ... return ...; }
+                  ...
+              - pattern-inside: |
+                  if (!$VALUE.matches("$REGEX")) { ... throw ...; }
+                  ...
+              - pattern-inside: |
+                  if ($OTHER || !$VALUE.matches("$REGEX")) { ... return ...; }
+                  ...
+              - pattern-inside: |
+                  if ($OTHER || !$VALUE.matches("$REGEX")) { ... throw ...; }
+                  ...
+          - pattern: $VALUE
+          - metavariable-regex:
+              metavariable: $REGEX
+              regex: ^\^?((\[(a-z|A-Z|0-9|\\+[wds.-]|[ _.,])+-?\]|\\+[wd])([+*?]|\{\d+(,\d*)?\})?)+\$?$
+      # Encodings whose output alphabet has no HTML metacharacters
+      - pattern: java.net.URLEncoder.encode(...)
+      - pattern: $ENCODER.encodeToString(...)
+      - pattern: $FORMAT.formatHex($BYTES)
+      # Conversions to types that cannot carry markup
+      - patterns:
+          - pattern-either:
+              - pattern: Integer.$PARSE(...)
+              - pattern: Long.$PARSE(...)
+              - pattern: Short.$PARSE(...)
+              - pattern: Byte.$PARSE(...)
+              - pattern: Double.$PARSE(...)
+              - pattern: Float.$PARSE(...)
+              - pattern: Boolean.$PARSE(...)
+          - metavariable-regex:
+              metavariable: $PARSE
+              regex: ^(parse\w+|valueOf)$
+      - pattern: java.util.UUID.fromString(...)
+      - pattern: $ANY.length
+      - patterns:
+          - pattern: $ANY.$MEASURE(...)
+          - metavariable-regex:
+              metavariable: $MEASURE
+              regex: ^(length|size|hashCode|indexOf|lastIndexOf|isEmpty|equals|equalsIgnoreCase|contains|containsKey|startsWith|endsWith)$
+      # The response is declared as a type that browsers do not render as markup
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $HEADERS.set("$NAME", "$TYPE");
+                  ...
+              - pattern-inside: |
+                  $HEADERS.add("$NAME", "$TYPE");
+                  ...
+              - pattern-inside: |
+                  $HEADERS.put("$NAME", $LIST.$OF("$TYPE"));
+                  ...
+              - pattern-inside: |
+                  HttpHandlers.of($STATUS, Headers.of("$NAME", "$TYPE"), $BODY)
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: ^(?i)content-type$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?i)\s*(text/(plain|csv|css|event-stream)|application/(json|problem\+json|octet-stream|pdf)|image/(png|jpeg|gif|webp))\s*(;|$)
+          - pattern: $SAFE
+
+    pattern-sinks:
+      # exchange.getResponseBody().write(data)
+      - patterns:
+          - pattern: $EXCHANGE.getResponseBody().write($DATA, ...)
+          - focus-metavariable: $DATA
+      # A variable that holds the response stream or a stream/writer around it
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $OUT = $EXCHANGE.getResponseBody();
+                  ...
+              - pattern-inside: |
+                  $OUT = new $WRAPPER(<... $EXCHANGE.getResponseBody() ...>, ...);
+                  ...
+              - pattern-inside: |
+                  $STREAM = $EXCHANGE.getResponseBody();
+                  ...
+                  $OUT = new $WRAPPER(<... $STREAM ...>, ...);
+                  ...
+              - pattern-inside: |
+                  try ($T $OUT = $EXCHANGE.getResponseBody()) { ... }
+              - pattern-inside: |
+                  try ($T $OUT = new $WRAPPER(<... $EXCHANGE.getResponseBody() ...>, ...)) { ... }
+              - pattern-inside: |
+                  try ($T $OUT = $EXCHANGE.getResponseBody(); $T1 $OTHER = $VALUE) { ... }
+              - pattern-inside: |
+                  try ($T1 $OTHER = $VALUE; $T $OUT = $EXCHANGE.getResponseBody()) { ... }
+              - pattern-inside: |
+                  try ($T1 $OTHER = $VALUE; $T $OUT = new $WRAPPER(<... $EXCHANGE.getResponseBody() ...>, ...)) { ... }
+              - pattern-inside: |
+                  try ($T1 $STREAM = $EXCHANGE.getResponseBody(); $T2 $OUT = new $WRAPPER(<... $STREAM ...>, ...)) { ... }
+              - pattern-inside: |
+                  $STREAM = $EXCHANGE.getResponseBody();
+                  ...
+                  try ($T $OUT = new $WRAPPER(<... $STREAM ...>, ...)) { ... }
+          - pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - pattern: $OUT.$WRITE($DATA, ...)
+                      - pattern: $OUT.append(...). ... .$WRITE($DATA, ...)
+                  - metavariable-regex:
+                      metavariable: $WRITE
+                      regex: ^(write|append|print|println|writeBytes|writeChars|writeUTF)$
+              - patterns:
+                  - pattern: $OUT.$WRITE(..., $DATA, ...)
+                  - metavariable-regex:
+                      metavariable: $WRITE
+                      regex: ^(printf|format)$
+              - pattern: $DATA.transferTo($OUT)
+          - focus-metavariable: $DATA
+      # A request stream copied straight into the response
+      - patterns:
+          - pattern: $DATA.transferTo($EXCHANGE.getResponseBody())
+          - focus-metavariable: $DATA
+      # HttpHandlers.of(status, headers, body) (since Java 18)
+      - patterns:
+          - pattern: com.sun.net.httpserver.HttpHandlers.of($STATUS, $HEADERS, $DATA)
+          - focus-metavariable: $DATA
